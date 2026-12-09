@@ -1221,6 +1221,197 @@ def sgo_mapa_folium(proximas, quantidade_maxima=150):
     return mapa
 
 
+# -----------------------------------------------------------------------------
+# CONSULTAS AVULSAS NOTAS SGO: coordenada, obra CCS e conta contrato.
+# Funcionam com a planilha SGO sozinha, independentemente da BASE_ANDAMENTO.
+# -----------------------------------------------------------------------------
+
+@st.cache_data(show_spinner=False, max_entries=3)
+def sgo_carregar_para_pesquisa(sgo_bytes):
+    """Le apenas CCS e CONTA CONTRATO, preservando o identificador da coluna M.
+
+    Os mesmos cabecalhos verificados pelo cruzamento original sao exigidos aqui.
+    Os numeros permanecem como texto para preservar zeros a esquerda.
+    """
+    with pd.ExcelFile(io.BytesIO(sgo_bytes), engine="openpyxl") as xls:
+        if len(xls.sheet_names) < 3 or norm(xls.sheet_names[1]) != "CCS" or norm(xls.sheet_names[2]) != "CONTA CONTRATO":
+            raise ValueError("A planilha NOTAS SGO precisa ter CCS na 2a aba e CONTA CONTRATO na 3a aba.")
+        partes = []
+        for aba in xls.sheet_names[1:3]:
+            tabela = pd.read_excel(xls, sheet_name=aba, dtype=str)
+            sgo_verificar_coluna(tabela, 10, "Latitude", f"NOTAS SGO/{aba}")
+            sgo_verificar_coluna(tabela, 11, "Longitude", f"NOTAS SGO/{aba}")
+            sgo_verificar_coluna(tabela, 12, "NÚMERO EXTRAÍDO (G)", f"NOTAS SGO/{aba}")
+            latitude, longitude, _ = normalize_coords(tabela.iloc[:, 10], tabela.iloc[:, 11])
+            partes.append(pd.DataFrame({
+                "ABA_SGO": aba,
+                "LINHA_SGO": np.arange(2, len(tabela) + 2),
+                "NUMERO_EXTRAIDO_SGO": tabela.iloc[:, 12].map(sgo_numero_obra),
+                "NOTA_SGO": tabela.iloc[:, 0].map(sgo_numero_obra),
+                "NOTA_CCS_SGO": get_col(tabela, ["NOTA CCS"]),
+                "STATUS_SGO": get_col(tabela, ["Status da nota"]),
+                "MUNICIPIO_SGO": get_col(tabela, ["Município"]),
+                "REGIONAL_SGO": get_col(tabela, ["Regional"]),
+                "DESCRICAO_SGO": get_col(tabela, ["Descrição da obra"]),
+                "LATITUDE_SGO": latitude,
+                "LONGITUDE_SGO": longitude,
+            }))
+    return pd.concat(partes, ignore_index=True)
+
+
+def sgo_interpretar_par_coordenadas(entrada):
+    """Aceita '-2.54, -44.18' ou '-2,54; -44,18' sem coordenada isolada."""
+    entrada = str(entrada).strip().replace("−", "-").replace("–", "-")
+    if not entrada:
+        raise ValueError("Informe latitude e longitude, por exemplo: -2.544972, -44.181949.")
+    if ";" in entrada:
+        partes = [x.strip() for x in entrada.split(";")]
+    else:
+        partes = re.findall(r"[+-]?\d+(?:[.,]\d+)?", entrada)
+    if len(partes) != 2:
+        raise ValueError("A busca por 50 m exige latitude E longitude. Ex.: -2.544972, -44.181949.")
+    try:
+        lat, lon = (float(x.replace(",", ".")) for x in partes)
+    except ValueError as exc:
+        raise ValueError("Coordenadas invalidas: utilize valores numericos.") from exc
+    if not (math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180):
+        raise ValueError("Latitude ou longitude fora do intervalo valido.")
+    # Corrige uma inversao evidente de latitude/longitude em territorio brasileiro.
+    invertidas = -75 <= lat <= -34 and -34 <= lon <= 6
+    if invertidas:
+        lat, lon = lon, lat
+    return lat, lon, invertidas
+
+
+def sgo_pesquisar_50m(sgo, latitude, longitude, raio_metros=50):
+    """Retorna TODOS os registros SGO das duas abas a ate o raio solicitado."""
+    raio_metros = float(raio_metros)
+    if raio_metros <= 0:
+        raise ValueError("O raio deve ser positivo.")
+    coord_validas = sgo.LATITUDE_SGO.notna() & sgo.LONGITUDE_SGO.notna()
+    validas = sgo.loc[coord_validas].copy()
+    validas["DISTANCIA_METROS"] = pd.Series(dtype="float64")
+    if validas.empty:
+        return validas
+    dist = haversine_km(float(latitude), float(longitude),
+                        validas.LATITUDE_SGO.to_numpy(dtype=float),
+                        validas.LONGITUDE_SGO.to_numpy(dtype=float)) * 1000
+    validas["DISTANCIA_METROS"] = dist
+    # Comparar ANTES do arredondamento para nao incluir pontos alem do raio.
+    validas = validas[validas.DISTANCIA_METROS.le(raio_metros + 1e-8)].copy()
+    validas["DISTANCIA_METROS"] = validas.DISTANCIA_METROS.round(2)
+    return validas.sort_values(["DISTANCIA_METROS", "ABA_SGO", "LINHA_SGO"], kind="stable")
+
+
+def sgo_pesquisar_numero(sgo, aba, numero):
+    """Busca exata na coluna M da aba indicada, sem confundir notas/contratos."""
+    aba = norm(aba)
+    if aba not in ("CCS", "CONTA CONTRATO"):
+        raise ValueError("Aba SGO invalida.")
+    chave = sgo_numero_obra(numero)
+    if not chave:
+        raise ValueError("Informe o numero completo da obra ou conta contrato.")
+    return sgo.loc[sgo.ABA_SGO.map(norm).eq(aba) &
+                   sgo.NUMERO_EXTRAIDO_SGO.eq(chave)].copy().sort_values("LINHA_SGO")
+
+
+def sgo_exibir_resultados_pesquisa(tabela, identificador, titulo):
+    """Mostra a auditoria e oferece download somente dos registros encontrados."""
+    if tabela is None:
+        return
+    st.metric("Registros encontrados", len(tabela))
+    if tabela.empty:
+        st.info("Nenhuma obra correspondente foi encontrada nesta consulta.")
+        return
+    st.dataframe(tabela, hide_index=True, use_container_width=True,
+                 height=min(460, max(150, len(tabela) * 35 + 42)))
+    st.download_button("📊 Baixar resultado da pesquisa (Excel)",
+                       data=make_excel_openpyxl_compat({titulo[:31]: tabela}),
+                       file_name=f"NIP_Pesquisa_SGO_{identificador}.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       key=f"nip_download_busca_sgo_{identificador}")
+
+
+def sgo_painel_pesquisas(sgo_bytes):
+    """Painel independente: nao exige executar o cruzamento com ANDAMENTO."""
+    assinatura = hashlib.sha256(sgo_bytes).hexdigest()
+    chave_assinatura = "nip_pesquisa_sgo_assinatura"
+    if st.session_state.get(chave_assinatura) != assinatura:
+        st.session_state[chave_assinatura] = assinatura
+        for key in ("coord", "ccs", "contrato"):
+            st.session_state.pop(f"nip_pesquisa_sgo_result_{key}", None)
+    st.subheader("🔎 Consultas individuais — NOTAS SGO")
+    st.caption("Pesquise somente no arquivo SGO enviado. Nao e necessario carregar BASE_ANDAMENTO "
+               "nem executar a comparacao completa para usar estas consultas.")
+    tab_geo, tab_ccs, tab_contrato = st.tabs([
+        "📍 Coordenada — 50 metros", "🔎 Numero da obra — CCS", "🧾 Conta contrato"
+    ])
+    with tab_geo:
+        entrada = st.text_input("Latitude e longitude do local", key="nip_busca_sgo_coord",
+                                placeholder="-2.544972, -44.181949",
+                                help="Informe as duas coordenadas. Para decimais com virgula, separe os valores por ponto e virgula.")
+        if st.button("Pesquisar obras em um raio de 50 m", key="nip_pesquisar_sgo_coordenadas"):
+            try:
+                lat, lon, invertidas = sgo_interpretar_par_coordenadas(entrada)
+                with st.spinner("Consultando coordenadas validas da CCS e CONTA CONTRATO..."):
+                    dados = sgo_carregar_para_pesquisa(sgo_bytes)
+                    encontrados = sgo_pesquisar_50m(dados, lat, lon, raio_metros=50)
+                st.session_state["nip_pesquisa_sgo_result_coord"] = (encontrados, (lat, lon, invertidas))
+            except Exception as exc:
+                st.session_state.pop("nip_pesquisa_sgo_result_coord", None)
+                st.error(f"Nao foi possivel consultar a coordenada: {exc}")
+        resultado = st.session_state.get("nip_pesquisa_sgo_result_coord")
+        if resultado is not None:
+            encontrados, (lat, lon, invertidas) = resultado
+            st.caption(f"Ponto pesquisado: {lat:.7f}, {lon:.7f} | Raio: 50 m | Abas: CCS e CONTA CONTRATO")
+            if invertidas:
+                st.warning("As coordenadas informadas estavam invertidas; foi usada a ordem latitude, longitude.")
+            sgo_exibir_resultados_pesquisa(encontrados, "COORDENADAS_50M", "PROXIMIDADE 50M")
+            if not encontrados.empty and st.checkbox("Ver resultados no mapa", key="nip_mapa_pesquisa_sgo"):
+                mapa = folium.Map(location=[lat, lon], zoom_start=17, tiles="OpenStreetMap")
+                folium.Circle([lat, lon], radius=50, fill=True, fill_opacity=0.08,
+                              color="#0D256C", tooltip="Raio de 50 metros").add_to(mapa)
+                folium.Marker([lat, lon], tooltip="Coordenada pesquisada",
+                              icon=folium.Icon(color="blue", icon="search")).add_to(mapa)
+                for _, linha in encontrados.head(150).iterrows():
+                    folium.Marker([float(linha.LATITUDE_SGO), float(linha.LONGITUDE_SGO)],
+                                  tooltip=f"SGO {linha.NOTA_SGO} | {linha.DISTANCIA_METROS} m",
+                                  popup=(f"Aba: {html.escape(str(linha.ABA_SGO))}<br>"
+                                         f"Numero: {html.escape(str(linha.NUMERO_EXTRAIDO_SGO))}<br>"
+                                         f"Nota SGO: {html.escape(str(linha.NOTA_SGO))}<br>"
+                                         f"Distancia: {linha.DISTANCIA_METROS} m"),
+                                  icon=folium.Icon(color="orange", icon="info-sign")).add_to(mapa)
+                st_folium(mapa, height=460, use_container_width=True)
+    with tab_ccs:
+        entrada_ccs = st.text_input("Numero da obra — aba CCS (coluna M)",
+                                     key="nip_busca_sgo_obra_ccs", placeholder="1084153062")
+        if st.button("Pesquisar numero da obra", key="nip_pesquisar_sgo_ccs"):
+            try:
+                with st.spinner("Pesquisando numero da obra na aba CCS..."):
+                    tabela = sgo_pesquisar_numero(sgo_carregar_para_pesquisa(sgo_bytes), "CCS", entrada_ccs)
+                st.session_state["nip_pesquisa_sgo_result_ccs"] = tabela
+            except Exception as exc:
+                st.session_state.pop("nip_pesquisa_sgo_result_ccs", None)
+                st.error(f"Nao foi possivel pesquisar: {exc}")
+        sgo_exibir_resultados_pesquisa(st.session_state.get("nip_pesquisa_sgo_result_ccs"),
+                                      "OBRA_CCS", "PESQUISA CCS")
+    with tab_contrato:
+        entrada_contrato = st.text_input("Numero da conta contrato — aba CONTA CONTRATO (coluna M)",
+                                         key="nip_busca_sgo_conta_contrato", placeholder="3003495433")
+        if st.button("Pesquisar conta contrato", key="nip_pesquisar_sgo_contrato"):
+            try:
+                with st.spinner("Pesquisando numero da conta contrato na terceira aba..."):
+                    tabela = sgo_pesquisar_numero(sgo_carregar_para_pesquisa(sgo_bytes),
+                                                  "CONTA CONTRATO", entrada_contrato)
+                st.session_state["nip_pesquisa_sgo_result_contrato"] = tabela
+            except Exception as exc:
+                st.session_state.pop("nip_pesquisa_sgo_result_contrato", None)
+                st.error(f"Nao foi possivel pesquisar: {exc}")
+        sgo_exibir_resultados_pesquisa(st.session_state.get("nip_pesquisa_sgo_result_contrato"),
+                                      "CONTA_CONTRATO", "PESQUISA CONTRATO")
+    st.divider()
+
+
 def main():
     st.set_page_config(page_title="NIP | Analise Andamento x SGO", page_icon="📍",
                        layout="wide", initial_sidebar_state="expanded")
@@ -1244,8 +1435,13 @@ def main():
     with c2:
         uploaded_s = st.file_uploader("2. NOTAS SGO.xlsx (abas CCS e CONTA CONTRATO)",
                                       type=["xlsx"], key="nip_upload_andamento_sgo_s")
+    # As pesquisas avulsas requerem somente NOTAS SGO, sem BASE_ANDAMENTO.
+    if uploaded_s:
+        bytes_sgo = uploaded_s.getvalue()
+        sgo_painel_pesquisas(bytes_sgo)
     if not uploaded_a or not uploaded_s:
-        st.info("Envie as duas planilhas para habilitar a analise.")
+        st.info("Envie as duas planilhas para executar a analise cruzada. "
+                "As consultas individuais acima exigem somente NOTAS SGO.")
         return
     bytes_and = uploaded_a.getvalue()
     bytes_sgo = uploaded_s.getvalue()
