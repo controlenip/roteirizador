@@ -27,9 +27,13 @@ import folium
 from folium.plugins import MarkerCluster
 from streamlit_folium import st_folium
 from sklearn.cluster import DBSCAN
+from sklearn.neighbors import BallTree
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl import Workbook
-import xlsxwriter
+try:
+    import xlsxwriter
+except ImportError:
+    xlsxwriter = None  # A exportacao usa openpyxl se o pacote nao estiver instalado.
 from openpyxl.utils import get_column_letter
 
 EARTH_KM = 6371.0088
@@ -501,6 +505,8 @@ def excel_safe(df):
 
 def make_excel(tables):
     """Modelo da Lista Continua com Excel rapido e formatacao padronizada."""
+    if xlsxwriter is None:
+        return make_excel_openpyxl_compat(tables)
     out=io.BytesIO()
     wb=xlsxwriter.Workbook(out,{"in_memory":True,"strings_to_urls":False})
     head=wb.add_format({"bold":True,"font_name":"Calibri","font_size":10,"font_color":"white","bg_color":"#002060","align":"center","valign":"vcenter","text_wrap":True})
@@ -733,7 +739,7 @@ def make_all_exports(r):
     return {"excel":whole,"kml":kml,"kmz":kmz,"equipes_excel_zip":per_excel.getvalue(),"equipes_mapas_zip":per_maps.getvalue()}
 
 
-def main():
+def main_analise_equipes_legado():
     st.set_page_config(page_title="NIP | Analise Cruzada de Equipes",page_icon="📍",layout="wide",initial_sidebar_state="expanded")
     st.markdown("""<style>.block-container{max-width:100%!important;padding-top:2.6rem!important;padding-left:2.2rem;padding-right:2.2rem}
     h1,h2,h3{color:#0D256C} [data-testid='stMetric']{background:#f8fafd;border-left:4px solid #0D256C;padding:12px 15px;border-radius:8px}
@@ -860,6 +866,477 @@ def main():
         f,g=st.columns(2)
         f.download_button("📚 Excel individual por equipe (ZIP)",exp["equipes_excel_zip"],file_name="NIP_Excel_Individual_Equipes.zip",mime="application/zip",use_container_width=True)
         g.download_button("🏠 KML e KMZ individual por equipe (ZIP)",exp["equipes_mapas_zip"],file_name="NIP_KML_KMZ_Equipes.zip",mime="application/zip",use_container_width=True)
+
+
+
+def make_excel_openpyxl_compat(tables):
+    """Exportacao compativel com Streamlit sem precisar instalar xlsxwriter."""
+    book = Workbook()
+    book.remove(book.active)
+    header_fill = PatternFill("solid", fgColor="002060")
+    header_font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    review_fill = PatternFill("solid", fgColor="FFF2CC")
+    for name, df in tables.items():
+        if df is None:
+            continue
+        sheet = book.create_sheet(str(name)[:31])
+        clean = df.drop(columns=["CHAVE_MUNICIPIO"], errors="ignore")
+        columns = list(clean.columns)
+        sheet.sheet_view.showGridLines = False
+        sheet.freeze_panes = "D2" if len(columns) >= 4 else "A2"
+        sheet.sheet_properties.tabColor = "002060"
+        sheet.row_dimensions[1].height = 34
+        for j, col in enumerate(columns, 1):
+            c = sheet.cell(1, j, str(col))
+            c.fill = header_fill
+            c.font = header_font
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        widths = [min(36, max(13, len(str(c)) + 2)) for c in columns]
+        for row_index, values in enumerate(clean.itertuples(index=False, name=None), 2):
+            for col_index, value in enumerate(values, 1):
+                if value is None or (not isinstance(value, (dict, list, set)) and pd.isna(value)):
+                    continue
+                if isinstance(value, (dict, list, set)):
+                    value = str(value)
+                if isinstance(value, np.integer):
+                    value = int(value)
+                if isinstance(value, np.floating):
+                    value = float(value)
+                if isinstance(value, str):
+                    value = value[:32700]
+                    if value.startswith(("=", "+", "-", "@")):
+                        value = "'" + value
+                cell = sheet.cell(row_index, col_index, value)
+                if row_index <= 66:
+                    widths[col_index - 1] = min(52, max(widths[col_index - 1], len(str(value)) + 2))
+                if "DISTANCIA" in norm(columns[col_index - 1]) and isinstance(value, (float, int)):
+                    cell.number_format = "0.00"
+                if columns[col_index - 1] == "CLASSIFICACAO" and value != "SEM CORRESPONDENCIA":
+                    cell.fill = review_fill
+        if columns:
+            sheet.auto_filter.ref = f"A1:{get_column_letter(len(columns))}{max(1, len(clean) + 1)}"
+        for j, width in enumerate(widths, 1):
+            sheet.column_dimensions[get_column_letter(j)].width = width
+    buf = io.BytesIO()
+    book.save(buf)
+    return buf.getvalue()
+
+
+# -----------------------------------------------------------------------------
+# NIP | Cruzamento de BASE_ANDAMENTO e NOTAS SGO
+# As rotinas anteriores de auditoria por equipe permanecem acima, sem alteracoes.
+# A interface principal usa somente as duas planilhas solicitadas.
+# -----------------------------------------------------------------------------
+
+def sgo_numero_obra(valor):
+    """Chave exata normalizada, sem transformar CCS em numero de SGO/contrato."""
+    t = tidy(valor).replace("\u00a0", " ").strip()
+    if not t or norm(t) in ("0", "0.0", "-", "NAN", "NONE", "NULL"):
+        return ""
+    if re.fullmatch(r"[0-9]+\.0+", t):
+        t = t.split(".")[0]
+    return t
+
+
+def sgo_verificar_coluna(df, indice, esperado, contexto):
+    if len(df.columns) <= indice or norm(df.columns[indice]) != norm(esperado):
+        encontrado = df.columns[indice] if len(df.columns) > indice else "(ausente)"
+        raise ValueError(
+            f"{contexto}: a coluna {get_column_letter(indice + 1)} precisa ser "
+            f"'{esperado}', mas consta '{encontrado}'. Confira o cabecalho do Excel."
+        )
+
+
+def sgo_ler_bases(andamento_bytes, sgo_bytes):
+    """Le as posicoes definidas pelo usuario, sem buscar numeros em colunas diferentes."""
+    with pd.ExcelFile(io.BytesIO(andamento_bytes), engine="openpyxl") as xls:
+        nome_aba = next((sh for sh in xls.sheet_names if norm(sh) == "NOTAS"), xls.sheet_names[0])
+        raw = pd.read_excel(xls, sheet_name=nome_aba, dtype=str)
+    sgo_verificar_coluna(raw, 4, "PROTOCOLO", "BASE_ANDAMENTO")
+    sgo_verificar_coluna(raw, 12, "LATITUDE", "BASE_ANDAMENTO")
+    sgo_verificar_coluna(raw, 13, "LONGITUDE", "BASE_ANDAMENTO")
+    lat, lon, invertidas = normalize_coords(raw.iloc[:, 12], raw.iloc[:, 13])
+    andamento = pd.DataFrame({
+        "LINHA_ANDAMENTO": np.arange(2, len(raw) + 2),
+        "NUMERO_OBRA": raw.iloc[:, 4].map(sgo_numero_obra),
+        "ID_SISCO": get_col(raw, ["ID SISCO", "ID ISCO"]),
+        "CONTA_CONTRATO": get_col(raw, ["CONTA CONTRATO"]),
+        "NOME_CLIENTE": get_col(raw, ["NOME", "CLIENTE"]),
+        "REGIONAL": get_col(raw, ["REGIONAL"]),
+        "MUNICIPIO": get_col(raw, ["MUNICIPIO", "MUNICÍPIO"]),
+        "ENDERECO": get_col(raw, ["ENDEREÇO", "ENDERECO"]),
+        "LEVANTADOR": get_col(raw, ["LEVANTADOR"]),
+        "PRAZO": get_col(raw, ["PRAZO"]),
+        "STATUS_LIST": get_col(raw, ["STATUS LIST"]),
+        "PRIORIDADE": get_col(raw, ["PRIORIDADE"]),
+        "LATITUDE_ANDAMENTO": lat,
+        "LONGITUDE_ANDAMENTO": lon,
+        "COORDENADAS_INVERTIDAS_CORRIGIDAS": np.where(invertidas, "SIM", "NÃO"),
+        "SITUACAO_COORDENADAS": np.where(lat.notna() & lon.notna(), "VALIDAS", "SEM COORDENADAS VALIDAS"),
+    })
+    andamento.index = pd.RangeIndex(len(andamento))
+
+    with pd.ExcelFile(io.BytesIO(sgo_bytes), engine="openpyxl") as xls:
+        if len(xls.sheet_names) < 3:
+            raise ValueError("NOTAS SGO precisa conter as abas GERAL, CCS e CONTA CONTRATO.")
+        if norm(xls.sheet_names[1]) != "CCS":
+            raise ValueError("A segunda aba do NOTAS SGO deve ser 'CCS' (numero na coluna M).")
+        if norm(xls.sheet_names[2]) != "CONTA CONTRATO":
+            raise ValueError("A terceira aba do NOTAS SGO deve ser 'CONTA CONTRATO'.")
+        frames = []
+        for aba in xls.sheet_names[1:3]:
+            raw_sgo = pd.read_excel(xls, sheet_name=aba, dtype=str)
+            sgo_verificar_coluna(raw_sgo, 12, "NÚMERO EXTRAÍDO (G)", f"SGO/{aba}")
+            sgo_verificar_coluna(raw_sgo, 10, "Latitude", f"SGO/{aba}")
+            sgo_verificar_coluna(raw_sgo, 11, "Longitude", f"SGO/{aba}")
+            la, lo, sw = normalize_coords(raw_sgo.iloc[:, 10], raw_sgo.iloc[:, 11])
+            part = pd.DataFrame({
+                "ABA_SGO": aba,
+                "LINHA_SGO": np.arange(2, len(raw_sgo) + 2),
+                "NOTA_SGO": raw_sgo.iloc[:, 0].map(sgo_numero_obra),
+                "NOTA_CCS_SGO": get_col(raw_sgo, ["NOTA CCS"]),
+                "NUMERO_EXTRAIDO_SGO": raw_sgo.iloc[:, 12].map(sgo_numero_obra),
+                "STATUS_SGO": get_col(raw_sgo, ["Status da nota"]),
+                "REGIONAL_SGO": get_col(raw_sgo, ["Regional"]),
+                "MUNICIPIO_SGO": get_col(raw_sgo, ["Município"]),
+                "DESCRICAO_SGO": get_col(raw_sgo, ["Descrição da obra"]),
+                "LATITUDE_SGO": la,
+                "LONGITUDE_SGO": lo,
+                "COORDENADAS_INVERTIDAS_SGO": np.where(sw, "SIM", "NÃO"),
+            })
+            frames.append(part)
+    sgo = pd.concat(frames, ignore_index=True)
+    return andamento, sgo, nome_aba
+
+
+def sgo_analisar_bases(andamento_bytes, sgo_bytes, raio_metros=50):
+    """Mesmo numero (somente CCS/M) e todas as distancias em ate 50m (CCS + contrato)."""
+    andamento, sgo, aba_andamento = sgo_ler_bases(andamento_bytes, sgo_bytes)
+    sgo_ccs = sgo[(sgo.ABA_SGO == "CCS") & sgo.NUMERO_EXTRAIDO_SGO.ne("")].copy()
+    numero_groups = {
+        chave: grupo for chave, grupo in sgo_ccs.groupby("NUMERO_EXTRAIDO_SGO", sort=False)
+    }
+    andamento["NUMERO_REPETIDO_SGO"] = np.where(
+        andamento.NUMERO_OBRA.ne("") & andamento.NUMERO_OBRA.isin(numero_groups), "SIM", "NÃO"
+    )
+    andamento["QTD_REGISTROS_SGO_MESMO_NUMERO"] = andamento.NUMERO_OBRA.map(
+        {k: len(g) for k, g in numero_groups.items()}
+    ).fillna(0).astype(int)
+    andamento["NOTAS_SGO_MESMO_NUMERO"] = andamento.NUMERO_OBRA.map({
+        k: " | ".join(dict.fromkeys(g.NOTA_SGO)) for k, g in numero_groups.items()
+    }).fillna("")
+    andamento["LINHAS_SGO_MESMO_NUMERO"] = andamento.NUMERO_OBRA.map({
+        k: ", ".join(g.LINHA_SGO.astype(str)) for k, g in numero_groups.items()
+    }).fillna("")
+
+    # A contagem de correspondencias por numero nao depende de coordenadas.
+    chaves_repetidas = set(andamento.loc[
+        andamento.NUMERO_REPETIDO_SGO.eq("SIM"), "NUMERO_OBRA"
+    ])
+    repetidos_agrupados = []
+    for chave in sorted(chaves_repetidas):
+        g_and = andamento[andamento.NUMERO_OBRA.eq(chave)]
+        g_sgo = numero_groups[chave]
+        repetidos_agrupados.append({
+            "NUMERO_OBRA": chave,
+            "REGISTROS_ANDAMENTO": len(g_and),
+            "REGISTROS_SGO_CCS": len(g_sgo),
+            "NOTAS_SGO": " | ".join(dict.fromkeys(g_sgo.NOTA_SGO)),
+            "LINHAS_ANDAMENTO": ", ".join(g_and.LINHA_ANDAMENTO.astype(str)),
+            "LINHAS_SGO_CCS": ", ".join(g_sgo.LINHA_SGO.astype(str)),
+        })
+    resumo_numeros = pd.DataFrame(repetidos_agrupados, columns=[
+        "NUMERO_OBRA", "REGISTROS_ANDAMENTO", "REGISTROS_SGO_CCS",
+        "NOTAS_SGO", "LINHAS_ANDAMENTO", "LINHAS_SGO_CCS"
+    ])
+
+    andamento["SGO_NO_RAIO_50M"] = "NÃO"
+    andamento["QUANTIDADE_SGO_NO_RAIO"] = 0
+    andamento["DISTANCIA_SGO_MAIS_PROXIMA_M"] = np.nan
+    for c in ["ABA_SGO_MAIS_PROXIMA", "NOTA_SGO_MAIS_PROXIMA", "NUMERO_SGO_MAIS_PROXIMO",
+              "STATUS_SGO_MAIS_PROXIMA", "MUNICIPIO_SGO_MAIS_PROXIMA"]:
+        andamento[c] = ""
+    andamento["LATITUDE_SGO_MAIS_PROXIMA"] = np.nan
+    andamento["LONGITUDE_SGO_MAIS_PROXIMA"] = np.nan
+    andamento["LINHA_SGO_MAIS_PROXIMA"] = np.nan
+
+    valido_and = andamento.LATITUDE_ANDAMENTO.notna() & andamento.LONGITUDE_ANDAMENTO.notna()
+    valido_sgo = sgo.LATITUDE_SGO.notna() & sgo.LONGITUDE_SGO.notna()
+    sgo_geo = sgo.loc[valido_sgo].reset_index(drop=True)
+    todos_pares = []
+    if valido_and.any() and not sgo_geo.empty:
+        coords_sgo = np.radians(sgo_geo[["LATITUDE_SGO", "LONGITUDE_SGO"]].to_numpy(dtype=float))
+        arvore = BallTree(coords_sgo, metric="haversine", leaf_size=40)
+        idx_and = andamento.index[valido_and]
+        coords_and = np.radians(andamento.loc[idx_and, ["LATITUDE_ANDAMENTO", "LONGITUDE_ANDAMENTO"]].to_numpy(dtype=float))
+        encontrados, distancias = arvore.query_radius(
+            coords_and, r=float(raio_metros) / (EARTH_KM * 1000),
+            return_distance=True, sort_results=True
+        )
+        for idx, candidatos, dist in zip(idx_and, encontrados, distancias):
+            if not len(candidatos):
+                continue
+            obra = andamento.loc[idx]
+            primeiro = sgo_geo.iloc[int(candidatos[0])]
+            andamento.at[idx, "SGO_NO_RAIO_50M"] = "SIM"
+            andamento.at[idx, "QUANTIDADE_SGO_NO_RAIO"] = len(candidatos)
+            andamento.at[idx, "DISTANCIA_SGO_MAIS_PROXIMA_M"] = round(float(dist[0]) * EARTH_KM * 1000, 2)
+            andamento.at[idx, "ABA_SGO_MAIS_PROXIMA"] = primeiro.ABA_SGO
+            andamento.at[idx, "NOTA_SGO_MAIS_PROXIMA"] = primeiro.NOTA_SGO
+            andamento.at[idx, "NUMERO_SGO_MAIS_PROXIMO"] = primeiro.NUMERO_EXTRAIDO_SGO
+            andamento.at[idx, "STATUS_SGO_MAIS_PROXIMA"] = primeiro.STATUS_SGO
+            andamento.at[idx, "MUNICIPIO_SGO_MAIS_PROXIMA"] = primeiro.MUNICIPIO_SGO
+            andamento.at[idx, "LATITUDE_SGO_MAIS_PROXIMA"] = primeiro.LATITUDE_SGO
+            andamento.at[idx, "LONGITUDE_SGO_MAIS_PROXIMA"] = primeiro.LONGITUDE_SGO
+            andamento.at[idx, "LINHA_SGO_MAIS_PROXIMA"] = int(primeiro.LINHA_SGO)
+            for candidato, d_rad in zip(candidatos, dist):
+                registro = sgo_geo.iloc[int(candidato)]
+                todos_pares.append({
+                    "LINHA_ANDAMENTO": int(obra.LINHA_ANDAMENTO),
+                    "NUMERO_OBRA": obra.NUMERO_OBRA,
+                    "MUNICIPIO_ANDAMENTO": obra.MUNICIPIO,
+                    "LEVANTADOR": obra.LEVANTADOR,
+                    "LATITUDE_ANDAMENTO": obra.LATITUDE_ANDAMENTO,
+                    "LONGITUDE_ANDAMENTO": obra.LONGITUDE_ANDAMENTO,
+                    "ABA_SGO": registro.ABA_SGO,
+                    "LINHA_SGO": int(registro.LINHA_SGO),
+                    "NOTA_SGO": registro.NOTA_SGO,
+                    "NUMERO_EXTRAIDO_SGO": registro.NUMERO_EXTRAIDO_SGO,
+                    "MUNICIPIO_SGO": registro.MUNICIPIO_SGO,
+                    "STATUS_SGO": registro.STATUS_SGO,
+                    "LATITUDE_SGO": registro.LATITUDE_SGO,
+                    "LONGITUDE_SGO": registro.LONGITUDE_SGO,
+                    "DISTANCIA_METROS": round(float(d_rad) * EARTH_KM * 1000, 2),
+                    "MESMO_NUMERO": "SIM" if (
+                        obra.NUMERO_OBRA and obra.NUMERO_OBRA == registro.NUMERO_EXTRAIDO_SGO
+                    ) else "NÃO",
+                })
+    pares_geo = pd.DataFrame(todos_pares, columns=[
+        "LINHA_ANDAMENTO", "NUMERO_OBRA", "MUNICIPIO_ANDAMENTO", "LEVANTADOR",
+        "LATITUDE_ANDAMENTO", "LONGITUDE_ANDAMENTO", "ABA_SGO", "LINHA_SGO", "NOTA_SGO",
+        "NUMERO_EXTRAIDO_SGO", "MUNICIPIO_SGO", "STATUS_SGO", "LATITUDE_SGO",
+        "LONGITUDE_SGO", "DISTANCIA_METROS", "MESMO_NUMERO",
+    ])
+    num_ok = andamento.NUMERO_REPETIDO_SGO.eq("SIM")
+    geo_ok = andamento.SGO_NO_RAIO_50M.eq("SIM")
+    andamento["CLASSIFICACAO"] = np.select(
+        [num_ok & geo_ok, num_ok, geo_ok],
+        ["MESMO NUMERO E ATE 50M", "SOMENTE NUMERO", "SOMENTE PROXIMIDADE"],
+        default="SEM CORRESPONDENCIA"
+    )
+    metricas = {
+        "Registros na Base Andamento": len(andamento),
+        "Numeros distintos repetidos": len(chaves_repetidas),
+        "Linhas Andamento com numero repetido": int(num_ok.sum()),
+        "Obras Andamento a ate 50 m": int(geo_ok.sum()),
+        "Obras com mesmo numero e a ate 50 m": int((num_ok & geo_ok).sum()),
+        "Obras apenas com mesmo numero": int((num_ok & ~geo_ok).sum()),
+        "Obras apenas proximas (numero diferente/ausente)": int((geo_ok & ~num_ok).sum()),
+        "Obras Andamento sem coordenadas validas": int((~valido_and).sum()),
+        "Registros SGO CCS": int((sgo.ABA_SGO == "CCS").sum()),
+        "Registros SGO Conta Contrato": int((sgo.ABA_SGO == "CONTA CONTRATO").sum()),
+        "Registros SGO validos para proximidade": int(valido_sgo.sum()),
+        "Pares geograficos encontrados": len(pares_geo),
+    }
+    parametros = pd.DataFrame([
+        ("ABA BASE ANDAMENTO", aba_andamento),
+        ("NUMERO ANDAMENTO", "Coluna E - PROTOCOLO"),
+        ("NUMERO SGO", "Coluna M - NUMERO EXTRAIDO (G), somente aba CCS"),
+        ("SGO PARA DISTANCIA", "Abas CCS e CONTA CONTRATO, colunas K/L"),
+        ("COORDENADAS ANDAMENTO", "Colunas M/N"),
+        ("RAIO EM METROS", raio_metros),
+        ("METODO", "Haversine - distancia geografica, nao percurso por estrada"),
+        ("SGO GERAL", "Nao utilizada para evitar dupla contagem"),
+        ("COORDENADAS INVALIDAS", "Desconsideradas apenas na proximidade"),
+        ("DATA PROCESSAMENTO", datetime.now().strftime("%d/%m/%Y %H:%M")),
+    ], columns=["PARAMETRO", "VALOR"])
+    return {
+        "andamento": andamento,
+        "sgo": sgo,
+        "repetidas": andamento.loc[num_ok].copy(),
+        "resumo_numeros": resumo_numeros,
+        "proximas": andamento.loc[geo_ok].copy(),
+        "pares_geo": pares_geo,
+        "ambos": andamento.loc[num_ok & geo_ok].copy(),
+        "so_numero": andamento.loc[num_ok & ~geo_ok].copy(),
+        "so_localizacao": andamento.loc[geo_ok & ~num_ok].copy(),
+        "sem_correspondencia": andamento.loc[~num_ok & ~geo_ok].copy(),
+        "sem_coordenadas": andamento.loc[~valido_and].copy(),
+        "metricas": metricas,
+        "parametros": parametros,
+    }
+
+
+def sgo_relatorio_excel(resultado):
+    """XLSX com evidencias e contagens; identificadores sempre como texto."""
+    m = resultado["metricas"]
+    tabelas = {
+        "RESUMO": pd.DataFrame(list(m.items()), columns=["INDICADOR", "QUANTIDADE"]),
+        "REPETIDOS POR NUMERO": resultado["resumo_numeros"],
+        "NUMEROS REPETIDOS": resultado["repetidas"],
+        "PROXIMIDADE 50M": resultado["proximas"],
+        "TODOS PARES 50M": resultado["pares_geo"],
+        "MESMO NUMERO E 50M": resultado["ambos"],
+        "APENAS NUMERO": resultado["so_numero"],
+        "APENAS LOCALIZACAO": resultado["so_localizacao"],
+        "SEM CORRESPONDENCIA": resultado["sem_correspondencia"],
+        "SEM COORDENADAS": resultado["sem_coordenadas"],
+        "ANDAMENTO COMPLETO": resultado["andamento"],
+        "PARAMETROS": resultado["parametros"],
+    }
+    # Reutiliza o exportador profissional presente no arquivo original.
+    return make_excel(tabelas)
+
+
+def sgo_mapa_folium(proximas, quantidade_maxima=150):
+    """Mapa opcional: representa a obra Andamento, SGO mais proxima e distancia."""
+    dados = proximas.dropna(subset=[
+        "LATITUDE_ANDAMENTO", "LONGITUDE_ANDAMENTO", "LATITUDE_SGO_MAIS_PROXIMA", "LONGITUDE_SGO_MAIS_PROXIMA"
+    ]).head(int(quantidade_maxima))
+    if dados.empty:
+        return None
+    mapa = folium.Map(location=[float(dados.LATITUDE_ANDAMENTO.median()), float(dados.LONGITUDE_ANDAMENTO.median())],
+                      zoom_start=11, tiles="OpenStreetMap", prefer_canvas=True)
+    obras_layer = folium.FeatureGroup(name="BASE ANDAMENTO", show=True)
+    sgo_layer = folium.FeatureGroup(name="SGO mais proxima", show=True)
+    limites = []
+    for row in dados.itertuples(index=False):
+        origem = [float(row.LATITUDE_ANDAMENTO), float(row.LONGITUDE_ANDAMENTO)]
+        destino = [float(row.LATITUDE_SGO_MAIS_PROXIMA), float(row.LONGITUDE_SGO_MAIS_PROXIMA)]
+        texto_a = html.escape(str(row.NUMERO_OBRA))
+        texto_s = html.escape(str(row.NOTA_SGO_MAIS_PROXIMA))
+        folium.Marker(origem, tooltip=f"Andamento: {texto_a}",
+                      popup=f"Andamento: {texto_a}<br>Distancia: {row.DISTANCIA_SGO_MAIS_PROXIMA_M} m",
+                      icon=folium.Icon(color="blue", icon="info-sign")).add_to(obras_layer)
+        folium.Marker(destino, tooltip=f"SGO: {texto_s}",
+                      popup=f"SGO: {texto_s}<br>Aba: {html.escape(str(row.ABA_SGO_MAIS_PROXIMA))}",
+                      icon=folium.Icon(color="orange", icon="info-sign")).add_to(sgo_layer)
+        folium.PolyLine([origem, destino], color="#718096", weight=2, dash_array="4,5").add_to(sgo_layer)
+        limites.extend([origem, destino])
+    obras_layer.add_to(mapa)
+    sgo_layer.add_to(mapa)
+    folium.LayerControl(collapsed=False).add_to(mapa)
+    if limites:
+        mapa.fit_bounds(limites)
+    return mapa
+
+
+def main():
+    st.set_page_config(page_title="NIP | Analise Andamento x SGO", page_icon="📍",
+                       layout="wide", initial_sidebar_state="expanded")
+    st.markdown("""<style>.block-container{max-width:100%!important;padding-top:2.6rem!important}
+    h1,h2,h3{color:#0D256C}[data-testid='stMetric']{background:#f7f9fd;border-left:4px solid #0D256C;
+    padding:12px 15px;border-radius:8px}</style>""", unsafe_allow_html=True)
+    st.title("📍 NIP | Analise Cruzada — BASE ANDAMENTO x NOTAS SGO")
+    st.caption("Verificacao de numero repetido (Andamento E x SGO CCS M) e obras a ate 50 metros "
+               "(Andamento M/N x SGO CCS e CONTA CONTRATO K/L).")
+    with st.sidebar:
+        st.header("⚙️ Regras da comparacao")
+        st.markdown("**Mesmo numero:** comparacao exata de PROTOCOLO com NUMERO EXTRAIDO (G), "
+                    "somente na aba CCS da SGO.")
+        st.markdown("**Proximidade:** raio fixo de **50 metros**, nas abas CCS e CONTA CONTRATO. "
+                    "A aba GERAL e ignorada para evitar contagem duplicada.")
+        st.info("Distancias medidas em linha reta (Haversine), e nao por estradas. "
+                "Registros sem coordenadas validas permanecem na comparacao de numeros.")
+    c1, c2 = st.columns(2, gap="medium")
+    with c1:
+        uploaded_a = st.file_uploader("1. BASE_ANDAMENTO.xlsx", type=["xlsx"], key="nip_upload_andamento_sgo_a")
+    with c2:
+        uploaded_s = st.file_uploader("2. NOTAS SGO.xlsx (abas CCS e CONTA CONTRATO)",
+                                      type=["xlsx"], key="nip_upload_andamento_sgo_s")
+    if not uploaded_a or not uploaded_s:
+        st.info("Envie as duas planilhas para habilitar a analise.")
+        return
+    bytes_and = uploaded_a.getvalue()
+    bytes_sgo = uploaded_s.getvalue()
+    sig = hashlib.sha256(bytes_and + bytes_sgo + b"analise-sgo-50m-v1").hexdigest()
+    if st.session_state.get("nip_sig_andamento_sgo") != sig:
+        st.session_state["nip_sig_andamento_sgo"] = sig
+        st.session_state.pop("nip_result_andamento_sgo", None)
+        st.session_state.pop("nip_excel_andamento_sgo", None)
+    if st.button("🔍 Comparar numeros e coordenadas (50 m)", type="primary", use_container_width=True):
+        try:
+            with st.spinner("Lendo abas, verificando numeros e calculando proximidades..."):
+                resultado = sgo_analisar_bases(bytes_and, bytes_sgo, raio_metros=50)
+                st.session_state["nip_result_andamento_sgo"] = resultado
+                st.session_state.pop("nip_excel_andamento_sgo", None)
+            st.success("Comparacao concluida. Os resultados podem ser conferidos e exportados.")
+        except Exception as exc:
+            st.session_state.pop("nip_result_andamento_sgo", None)
+            st.error(f"Nao foi possivel concluir a analise: {exc}")
+            return
+    r = st.session_state.get("nip_result_andamento_sgo")
+    if r is None:
+        return
+    m = r["metricas"]
+    a,b,c,d,e,f = st.columns(6)
+    a.metric("Obras no Andamento", f"{m['Registros na Base Andamento']:,}".replace(",","."))
+    b.metric("Numeros distintos repetidos", f"{m['Numeros distintos repetidos']:,}".replace(",","."))
+    c.metric("Registros com numero repetido", f"{m['Linhas Andamento com numero repetido']:,}".replace(",","."))
+    d.metric("Obras dentro de 50 m", f"{m['Obras Andamento a ate 50 m']:,}".replace(",","."))
+    e.metric("Mesmo numero e a ate 50 m", f"{m['Obras com mesmo numero e a ate 50 m']:,}".replace(",","."))
+    f.metric("Apenas proximidade", f"{m['Obras apenas proximas (numero diferente/ausente)']:,}".replace(",","."))
+    st.caption("Numeros distintos nao sao a mesma coisa que linhas repetidas. A contagem de 'obras dentro de 50 m' "
+               "considera cada registro do Andamento uma unica vez, mesmo com diversas obras SGO ao redor.")
+
+    t1,t2,t3,t4,t5,t6 = st.tabs([
+        "📊 Resumo geral", "🔁 Numeros repetidos", "📍 Ate 50 metros",
+        "🔎 Somente proximidade", "⚠️ Sem coordenadas", "🗺️ Mapa"
+    ])
+    with t1:
+        st.dataframe(pd.DataFrame(list(m.items()), columns=["INDICADOR", "QUANTIDADE"]),
+                     hide_index=True, use_container_width=True, height=450)
+        st.subheader("Base Andamento com classificacao de cada obra")
+        filtro = st.selectbox("Tipo de correspondencia", ["TODAS", "MESMO NUMERO E ATE 50M",
+                              "SOMENTE NUMERO", "SOMENTE PROXIMIDADE", "SEM CORRESPONDENCIA"])
+        tabela = r["andamento"]
+        if filtro != "TODAS":
+            tabela = tabela[tabela.CLASSIFICACAO.eq(filtro)]
+        st.dataframe(tabela, hide_index=True, use_container_width=True, height=420)
+    with t2:
+        st.markdown("**Correspondencia:** BASE_ANDAMENTO!E (PROTOCOLO) = NOTAS_SGO!CCS!M (NUMERO EXTRAIDO (G)).")
+        st.metric("Numeros unicos repetidos", len(r["resumo_numeros"]))
+        st.dataframe(r["resumo_numeros"], hide_index=True, use_container_width=True, height=310)
+        st.subheader("Registros do Andamento com numero repetido")
+        st.dataframe(r["repetidas"], hide_index=True, use_container_width=True, height=400)
+    with t3:
+        st.markdown("**Proximidade:** todas as obras SGO das abas CCS e CONTA CONTRATO com coordenadas "
+                    "validas, em raio de ate 50 metros de cada obra do Andamento.")
+        st.dataframe(r["proximas"], hide_index=True, use_container_width=True, height=420)
+        st.subheader("Todas as correspondencias dentro do raio")
+        st.caption("Uma mesma obra Andamento pode aparecer varias vezes nesta tabela quando ha varias obras SGO no raio.")
+        st.dataframe(r["pares_geo"], hide_index=True, use_container_width=True, height=340)
+    with t4:
+        st.markdown("**Possivel sobreposicao de obras:** coordenadas proximas sem o mesmo numero "
+                    "entre Andamento E e SGO CCS M.")
+        st.dataframe(r["so_localizacao"], hide_index=True, use_container_width=True, height=460)
+        st.subheader("Mesmo numero e proximidade confirmados")
+        st.dataframe(r["ambos"], hide_index=True, use_container_width=True, height=290)
+    with t5:
+        st.metric("Registros Andamento sem coordenadas validas", len(r["sem_coordenadas"]))
+        st.caption("Essas obras nao entram na comparacao por distancia, mas podem constar em Numeros repetidos.")
+        st.dataframe(r["sem_coordenadas"], hide_index=True, use_container_width=True, height=450)
+    with t6:
+        st.caption("Mapa opcional dos pares mais proximos (ate 150 obras do Andamento). Azul = Andamento; "
+                   "laranja = SGO. A linha representa distancia direta, nao trajeto de rua.")
+        if st.checkbox("Mostrar mapa de correspondencias", value=False):
+            mapa = sgo_mapa_folium(r["proximas"], quantidade_maxima=150)
+            if mapa is None:
+                st.info("Nenhuma correspondencia geografica para apresentar no mapa.")
+            else:
+                st_folium(mapa, height=600, use_container_width=True)
+    st.divider()
+    st.subheader("📥 Exportar auditoria completa")
+    st.caption("Excel com resumo, numeros repetidos, obras a ate 50 m, todos os pares, "
+               "sobreposicoes, obras sem coordenadas e consolidado do Andamento.")
+    if "nip_excel_andamento_sgo" not in st.session_state:
+        with st.spinner("Preparando planilha de auditoria..."):
+            st.session_state["nip_excel_andamento_sgo"] = sgo_relatorio_excel(r)
+    st.download_button("📊 Baixar analise BASE_ANDAMENTO x NOTAS_SGO (Excel)",
+                       data=st.session_state["nip_excel_andamento_sgo"],
+                       file_name="NIP_Analise_Andamento_x_Notas_SGO_50m.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       use_container_width=True)
 
 
 if __name__ == "__main__":
